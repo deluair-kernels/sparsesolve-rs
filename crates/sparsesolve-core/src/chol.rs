@@ -110,10 +110,34 @@ impl Symbolic {
         })
     }
     pub fn mixed(&self, a: &Csc) -> Result<MixedCholesky, Error> {
+        self.0.analysis.check(a)?;
+        a.symmetric()?;
+        // Equilibrate before narrowing. Mirror the same multiplication
+        // order in both triangles, even for widely disparate units.
+        let mut scaling = Vec::with_capacity(a.n);
+        for j in 0..a.n {
+            let col = a.p[j]..a.p[j + 1];
+            let idx = a.i[col.clone()]
+                .binary_search(&j)
+                .map_err(|_| Error::NotPositiveDefinite(j))?;
+            let d = a.x[col.start + idx];
+            if d <= 0. {
+                return Err(Error::NotPositiveDefinite(j));
+            }
+            scaling.push(d.sqrt().recip());
+        }
+        let mut scaled = a.clone();
+        for j in 0..a.n {
+            for k in a.p[j]..a.p[j + 1] {
+                let i = a.i[k];
+                scaled.x[k] = a.x[k] * scaling[i.min(j)] * scaling[i.max(j)];
+            }
+        }
         Ok(MixedCholesky {
             symbolic: self.clone(),
-            l: self.numeric(a)?,
+            l: self.numeric(&scaled)?,
             a: a.clone(),
+            scaling,
         })
     }
     fn numeric<T: Real>(&self, a: &Csc) -> Result<Vec<T>, Error> {
@@ -151,24 +175,39 @@ impl Symbolic {
                 }
             }
             // Dense panel Cholesky, column-major with contiguous rank-one updates.
-            for j in 0..b.width {
-                let (left, right) = block.split_at_mut((j + 1) * h);
-                let v = &mut left[j * h..];
-                if !v[j].valid() {
-                    return Err(Error::NonFinite);
+            const TILE: usize = 24;
+            for start in (0..b.width).step_by(TILE) {
+                let end = (start + TILE).min(b.width);
+                for j in start..end {
+                    let (left, right) = block.split_at_mut((j + 1) * h);
+                    let v = &mut left[j * h..];
+                    if !v[j].valid() {
+                        return Err(Error::NonFinite);
+                    }
+                    if v[j] <= T::default() {
+                        return Err(Error::NotPositiveDefinite(b.first + j));
+                    }
+                    let diag = v[j].sqrt();
+                    v[j] = diag;
+                    for x in &mut v[j + 1..] {
+                        *x = *x / diag
+                    }
+                    for (k, out) in (j + 1..end).zip(right.chunks_exact_mut(h)) {
+                        let scale = v[k];
+                        for (x, &y) in out[k..].iter_mut().zip(&v[k..]) {
+                            *x -= scale * y
+                        }
+                    }
                 }
-                if v[j] <= T::default() {
-                    return Err(Error::NotPositiveDefinite(b.first + j));
-                }
-                let diag = v[j].sqrt();
-                v[j] = diag;
-                for x in &mut v[j + 1..] {
-                    *x = *x / diag
-                }
-                for (k, out) in (j + 1..b.width).zip(right.chunks_exact_mut(h)) {
-                    let scale = v[k];
-                    for (x, &y) in out[k..].iter_mut().zip(&v[k..]) {
-                        *x -= scale * y
+                // Stream each trailing column once per tile. All multipliers
+                // for a tile have already been computed above.
+                let (tile, remaining) = block.split_at_mut(end * h);
+                for (k, out) in (end..b.width).zip(remaining.chunks_exact_mut(h)) {
+                    for v in tile[start * h..].chunks_exact(h) {
+                        let scale = v[k];
+                        for (x, &y) in out[k..].iter_mut().zip(&v[k..]) {
+                            *x -= scale * y
+                        }
                     }
                 }
             }
@@ -274,6 +313,7 @@ impl Cholesky {
 pub struct MixedCholesky {
     symbolic: Symbolic,
     l: Vec<f32>,
+    scaling: Vec<f64>,
     a: Csc,
 }
 #[derive(Debug)]
@@ -287,6 +327,28 @@ fn norm(v: &[f64]) -> f64 {
     v.iter().fold(0f64, |m, x| m.max(x.abs()))
 }
 impl MixedCholesky {
+    fn correction(&self, x: &mut [f64], work: &mut [f32]) -> Result<(), Error> {
+        if x.len() != self.a.n {
+            return Err(Error::Dimension);
+        }
+        for (v, d) in x.iter_mut().zip(&self.scaling) {
+            *v *= d;
+        }
+        finite(x)?;
+        let peak = norm(x);
+        if peak == 0. {
+            return Ok(());
+        }
+        for v in x.iter_mut() {
+            *v /= peak;
+        }
+        self.symbolic.solve(&self.l, x, work)?;
+        for (v, d) in x.iter_mut().zip(&self.scaling) {
+            *v = (*v * peak) * d;
+        }
+        finite(x)
+    }
+
     pub fn solve(&self, b: &[f64], tol: f64, max_steps: usize) -> Result<Refined, Error> {
         if !tol.is_finite() || tol < 0. {
             return Err(Error::InvalidInput);
@@ -294,7 +356,7 @@ impl MixedCholesky {
         let a = &self.a;
         let mut x = b.to_vec();
         let mut work = vec![0f32; a.n];
-        self.symbolic.solve(&self.l, &mut x, &mut work)?;
+        self.correction(&mut x, &mut work)?;
         let mut r = vec![0.; a.n];
         let anorm =
             a.p.windows(2)
@@ -306,7 +368,7 @@ impl MixedCholesky {
             r.copy_from_slice(b);
             for (j, &v) in x.iter().enumerate() {
                 for k in a.p[j]..a.p[j + 1] {
-                    r[a.i[k]] -= a.x[k] * v
+                    r[a.i[k]] = (-a.x[k]).mul_add(v, r[a.i[k]])
                 }
             }
             finite(&r)?;
@@ -324,11 +386,22 @@ impl MixedCholesky {
                     converged,
                 });
             }
-            self.symbolic.solve(&self.l, &mut r, &mut work)?;
+            self.correction(&mut r, &mut work)?;
+            let mut changed = false;
             for (v, &d) in x.iter_mut().zip(&r) {
-                *v += d
+                let next = *v + d;
+                changed |= next != *v;
+                *v = next;
             }
             corrections += 1;
+            if !changed {
+                return Ok(Refined {
+                    x,
+                    corrections,
+                    backward_error,
+                    converged: false,
+                });
+            }
         }
     }
 }

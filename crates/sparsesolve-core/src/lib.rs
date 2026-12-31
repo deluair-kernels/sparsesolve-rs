@@ -6,7 +6,7 @@ mod lu;
 mod ordering;
 pub use chol::{Cholesky, MixedCholesky, Refined, Symbolic};
 pub use ldl::{Ldl, Pivot, Regularization};
-pub use lu::{Lu, LuMethod};
+pub use lu::{BlockLu, Lu, LuMethod};
 pub use ordering::Ordering;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,7 +80,10 @@ impl Csc {
     }
     /// Duplicate coordinates are summed. Explicit zeros remain structural.
     pub fn from_triplets(n: usize, mut entries: Vec<(usize, usize, f64)>) -> Result<Self, Error> {
-        if n == 0 || n == usize::MAX || entries.iter().any(|&(r, c, _)| r >= n || c >= n) {
+        if n == 0
+            || n >= isize::MAX as usize / std::mem::size_of::<usize>()
+            || entries.iter().any(|&(r, c, _)| r >= n || c >= n)
+        {
             return Err(Error::InvalidInput);
         }
         entries.sort_by_key(|&(r, c, _)| (c, r));
@@ -142,7 +145,8 @@ impl Csc {
     }
 }
 fn finite(x: &[f64]) -> Result<(), Error> {
-    if x.iter().all(|v| v.is_finite()) {
+    // A non-short-circuit reduction lets the compiler check full SIMD lanes.
+    if x.iter().fold(true, |ok, v| ok & v.is_finite()) {
         Ok(())
     } else {
         Err(Error::NonFinite)
@@ -182,3 +186,8 @@ impl Analysis {
         Ok(Symbolic::build(self, a))
     }
 }
+
+mod chain;
+pub use chain::ChainLdl;
+mod diagnostics;
+pub use diagnostics::Residual;

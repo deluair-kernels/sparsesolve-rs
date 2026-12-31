@@ -529,3 +529,249 @@ impl Packed {
         }
     }
 }
+
+impl Lu {
+    /// Solve Aᵀx=b. Undo the final permutation first, then traverse Uᵀ
+    /// and Lᵀ in pivot coordinates, gathering instead of scattering.
+    pub fn solve_transpose_in_place(&self, b: &mut [f64]) -> Result<(), Error> {
+        if b.len() != self.order.len() {
+            return Err(Error::Dimension);
+        }
+        for &(i, j) in self.swaps.iter().rev() {
+            b.swap(i, j)
+        }
+        for (k, &r) in self.pivots.iter().enumerate() {
+            let mut v = b[r];
+            for (idx, row) in self.upper.positions(k) {
+                v -= self.upper.values[idx] * b[row];
+            }
+            b[r] = v / self.diagonal[k];
+        }
+        for (k, &r) in self.pivots.iter().enumerate().rev() {
+            let mut v = b[r];
+            for (idx, row) in self.lower.positions(k) {
+                v -= self.lower.values[idx] * b[row];
+            }
+            b[r] = v;
+        }
+        crate::finite(b)
+    }
+
+    /// Hager-style estimate of 1/(||A||₁ ||A⁻¹||₁). Supply the matrix
+    /// whose factors these are. This is a diagnostic, not a certified bound.
+    pub fn rcond_one(&self, a: &Csc) -> Result<f64, Error> {
+        let n = a.n;
+        if self.order.len() != n {
+            return Err(Error::Dimension);
+        }
+        let norm =
+            a.p.windows(2)
+                .map(|w| a.x[w[0]..w[1]].iter().map(|v| v.abs()).sum())
+                .fold(0f64, f64::max);
+        if norm == 0. || !norm.is_finite() {
+            return Err(Error::InvalidInput);
+        }
+        let mut x = vec![1. / n as f64; n];
+        let mut y = x.clone();
+        let mut estimate = 0.;
+        for _ in 0..8 {
+            y.copy_from_slice(&x);
+            self.solve_in_place(&mut y)?;
+            let next = y.iter().map(|v| v.abs()).sum::<f64>();
+            if next <= estimate {
+                break;
+            }
+            estimate = next;
+            for v in &mut y {
+                *v = if *v < 0. { -1. } else { 1. };
+            }
+            self.solve_transpose_in_place(&mut y)?;
+            let j = (0..n)
+                .max_by(|&i, &j| y[i].abs().total_cmp(&y[j].abs()))
+                .unwrap();
+            if y[j].abs() <= y.iter().zip(&x).map(|(v, w)| v * w).sum::<f64>() {
+                break;
+            }
+            x.fill(0.);
+            x[j] = 1.;
+        }
+        if estimate == 0. {
+            return Err(Error::NonFinite);
+        }
+        Ok((1. / (norm * estimate)).min(1.))
+    }
+
+    /// Solve contiguous columns of length n using up to workers scoped
+    /// threads. Workers share immutable factors and disjoint output slices.
+    pub fn solve_many(&self, rhs: &mut [f64], workers: usize) -> Result<(), Error> {
+        let n = self.order.len();
+        if workers == 0 || !rhs.len().is_multiple_of(n) {
+            return Err(Error::Dimension);
+        }
+        let cols = rhs.len() / n;
+        let workers = workers
+            .min(cols)
+            .min(std::thread::available_parallelism().map_or(1, usize::from));
+        let solve = |chunk: &mut [f64]| {
+            chunk
+                .chunks_exact_mut(n)
+                .try_for_each(|b| self.solve_in_place(b))
+        };
+        if workers <= 1 {
+            return solve(rhs);
+        }
+        std::thread::scope(|scope| {
+            let handles = rhs
+                .chunks_mut(cols.div_ceil(workers) * n)
+                .map(|chunk| scope.spawn(move || solve(chunk)))
+                .collect::<Vec<_>>();
+            for h in handles {
+                h.join().expect("LU solve worker panicked")?;
+            }
+            Ok(())
+        })
+    }
+}
+
+impl Lu {
+    /// Row-major simultaneous RHS. Keep the pivot row in a small stack
+    /// tile while applying the same sparse scatter to every RHS lane.
+    pub fn solve_interleaved<const WIDTH: usize>(
+        &self,
+        b: &mut [[f64; WIDTH]],
+    ) -> Result<(), Error> {
+        if b.len() != self.pivots.len() || WIDTH == 0 {
+            return Err(Error::Dimension);
+        }
+        for (k, &r) in self.pivots.iter().enumerate() {
+            self.lower.update_rows(k, b[r], b);
+        }
+        for (k, &r) in self.pivots.iter().enumerate().rev() {
+            let row = &mut b[r];
+            let inverse = self.diagonal[k].recip();
+            if inverse.is_normal() {
+                for v in row.iter_mut() {
+                    *v *= inverse;
+                }
+            } else {
+                for v in row.iter_mut() {
+                    *v /= self.diagonal[k];
+                }
+            }
+            self.upper.update_rows(k, *row, b);
+        }
+        for &(i, j) in &self.swaps {
+            b.swap(i, j);
+        }
+        crate::finite(b.as_flattened())
+    }
+}
+
+impl Packed {
+    #[inline]
+    fn update_rows<const WIDTH: usize>(
+        &self,
+        k: usize,
+        pivot: [f64; WIDTH],
+        b: &mut [[f64; WIDTH]],
+    ) {
+        for (idx, row) in self.positions(k) {
+            let out = &mut b[row];
+            let v = -self.values[idx];
+            for j in 0..WIDTH {
+                out[j] = v.mul_add(pivot[j], out[j]);
+            }
+        }
+    }
+}
+
+/// Independently factored contiguous diagonal blocks. Reject even a single
+/// structural edge between blocks. The final block may be shorter.
+pub struct BlockLu {
+    size: usize,
+    n: usize,
+    factors: Vec<Lu>,
+}
+
+impl BlockLu {
+    pub fn factor(
+        a: &Csc,
+        size: usize,
+        order: crate::Ordering,
+        method: LuMethod,
+    ) -> Result<Self, Error> {
+        if size == 0 || size > a.n {
+            return Err(Error::Dimension);
+        }
+        let mut factors = Vec::with_capacity(a.n.div_ceil(size));
+        for start in (0..a.n).step_by(size) {
+            let end = (start + size).min(a.n);
+            let range = a.p[start]..a.p[end];
+            let rows = &a.i[range.clone()];
+            if rows.iter().any(|r| !(start..end).contains(r)) {
+                return Err(Error::PatternMismatch);
+            }
+            let block = Csc::new(
+                end - start,
+                a.p[start..=end].iter().map(|p| p - range.start).collect(),
+                rows.iter().map(|i| i - start).collect(),
+                a.x[range].to_vec(),
+            )?;
+            let lu = block
+                .analyze(order)
+                .lu(&block, method)
+                .map_err(|e| match e {
+                    Error::Singular(k) => Error::Singular(start + k),
+                    _ => e,
+                })?;
+            factors.push(lu);
+        }
+        Ok(Self {
+            size,
+            n: a.n,
+            factors,
+        })
+    }
+
+    /// Copy and solve row-major RHS tiles, splitting only between independent
+    /// blocks. The calling thread participates in the work.
+    pub fn solve_into<const WIDTH: usize>(
+        &self,
+        b: &[[f64; WIDTH]],
+        x: &mut [[f64; WIDTH]],
+        workers: usize,
+    ) -> Result<(), Error> {
+        if b.len() != self.n || x.len() != self.n || workers == 0 || WIDTH == 0 {
+            return Err(Error::Dimension);
+        }
+        let workers = workers.min(std::thread::available_parallelism().map_or(1, usize::from));
+        let count = self.factors.len().div_ceil(workers);
+        let rows = count * self.size;
+        type Job<'a, const W: usize> = ((&'a mut [[f64; W]], &'a [[f64; W]]), &'a [Lu]);
+        let solve = |((dst, src), factors): Job<'_, WIDTH>| {
+            dst.copy_from_slice(src);
+            for (part, lu) in dst.chunks_mut(self.size).zip(factors) {
+                lu.solve_interleaved(part)?;
+            }
+            Ok::<(), Error>(())
+        };
+        let mut groups = x
+            .chunks_mut(rows)
+            .zip(b.chunks(rows))
+            .zip(self.factors.chunks(count));
+        let first = groups.next().unwrap();
+        if groups.len() == 0 {
+            return solve(first);
+        }
+        std::thread::scope(|scope| {
+            let handles = groups
+                .map(|group| scope.spawn(move || solve(group)))
+                .collect::<Vec<_>>();
+            solve(first)?;
+            for handle in handles {
+                handle.join().expect("block LU worker panicked")?;
+            }
+            Ok(())
+        })
+    }
+}
