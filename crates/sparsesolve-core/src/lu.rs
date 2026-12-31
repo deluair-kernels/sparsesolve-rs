@@ -55,8 +55,17 @@ impl Columns {
 
 /// Partial-pivoted PAQ = LU. Both strict triangles address original rows,
 /// so the workspace for the two substitutions is the right hand side itself.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Lu {
+    order: Vec<usize>,
+    method: LuMethod,
+    lower: Packed,
+    upper: Packed,
+    pivots: Vec<usize>,
+    diagonal: Vec<f64>,
+    swaps: Vec<(usize, usize)>,
+}
+struct Builder {
     lower: Columns,
     upper: Columns,
     pivots: Vec<usize>,
@@ -69,7 +78,7 @@ const NONE: usize = usize::MAX;
 impl Lu {
     pub(crate) fn factor(a: &Csc, order: &[usize], method: LuMethod) -> Result<Self, Error> {
         let n = a.n;
-        let mut lu = Self {
+        let mut lu = Builder {
             lower: Columns::new(n),
             upper: Columns::new(n),
             pivots: Vec::with_capacity(n),
@@ -93,12 +102,94 @@ impl Lu {
             }
             dest[r] = NONE;
         }
-        Ok(lu)
+        Ok(Self {
+            order: order.to_vec(),
+            method,
+            lower: Packed::new(lu.lower),
+            upper: Packed::new(lu.upper),
+            pivots: lu.pivots,
+            diagonal: lu.diagonal,
+            swaps: lu.swaps,
+        })
+    }
+
+    /// Replay the previous column structure with a numerical partial-pivot
+    /// check. New fill or a stronger pivot triggers fresh factorization with
+    /// the original method and column permutation. The old factor stays valid.
+    pub fn refactor(&self, a: &Csc) -> Result<Self, Error> {
+        if a.n != self.order.len() {
+            return Err(Error::Dimension);
+        }
+        if let Some(updated) = self.replay(a) {
+            return Ok(updated);
+        }
+        Self::factor(a, &self.order, self.method)
+    }
+
+    fn replay(&self, a: &Csc) -> Option<Self> {
+        let mut result = self.clone();
+        let mut rank = vec![0; a.n];
+        for (k, &r) in self.pivots.iter().enumerate() {
+            rank[r] = k
+        }
+        let mut work = vec![0.; a.n];
+        let mut allowed = vec![NONE; a.n];
+        let mut schedule = Vec::with_capacity(a.n);
+        for (k, &j) in self.order.iter().enumerate() {
+            let pivot = self.pivots[k];
+            allowed[pivot] = k;
+            schedule.clear();
+            for (index, row) in self.upper.positions(k) {
+                allowed[row] = k;
+                schedule.push((rank[row], index, row));
+            }
+            for (_, row) in self.lower.positions(k) {
+                allowed[row] = k
+            }
+            for t in a.p[j]..a.p[j + 1] {
+                if allowed[a.i[t]] != k {
+                    return None;
+                }
+                work[a.i[t]] = a.x[t];
+            }
+            // Packing can change the storage order of U. Eliminate earlier
+            // pivot rows first, regardless of the original row labels.
+            schedule.sort_unstable_by_key(|t| t.0);
+            for &(column, index, r) in &schedule {
+                let v = std::mem::take(&mut work[r]);
+                if !v.is_finite() {
+                    return None;
+                }
+                result.upper.values[index] = v;
+                if v == 0. {
+                    continue;
+                }
+                for (idx, row) in self.lower.positions(column) {
+                    if allowed[row] != k {
+                        return None;
+                    }
+                    work[row] -= v * result.lower.values[idx];
+                }
+            }
+            let d = std::mem::take(&mut work[pivot]);
+            if d == 0. || !d.is_finite() {
+                return None;
+            }
+            result.diagonal[k] = d;
+            for (idx, r) in self.lower.positions(k) {
+                let x = std::mem::take(&mut work[r]);
+                if !x.is_finite() || x.abs() > d.abs() {
+                    return None;
+                }
+                result.lower.values[idx] = x / d;
+            }
+        }
+        Some(result)
     }
 
     /// Stored coefficients of both triangles, counting the implicit unit diagonal.
     pub fn nnz(&self) -> usize {
-        self.lower.entries.len() + self.upper.entries.len() + 2 * self.pivots.len()
+        self.lower.values.len() + self.upper.values.len() + 2 * self.pivots.len()
     }
 
     pub fn log_abs_det(&self) -> f64 {
@@ -111,9 +202,7 @@ impl Lu {
         }
         for (k, &r) in self.pivots.iter().enumerate() {
             let v = b[r];
-            for &(i, x) in self.lower.get(k) {
-                b[i] -= x * v;
-            }
+            self.lower.update(k, v, b);
         }
         for (k, &r) in self.pivots.iter().enumerate().rev() {
             b[r] /= self.diagonal[k];
@@ -121,16 +210,15 @@ impl Lu {
             if !v.is_finite() {
                 return Err(Error::NonFinite);
             }
-            for &(i, x) in self.upper.get(k) {
-                b[i] -= x * v;
-            }
+            self.upper.update(k, v, b);
         }
         for &(i, j) in &self.swaps {
             b.swap(i, j);
         }
         Ok(())
     }
-
+}
+impl Builder {
     fn gilbert_peierls(&mut self, a: &Csc, order: &[usize]) -> Result<(), Error> {
         let n = a.n;
         let mut pivot_index = vec![NONE; n];
@@ -365,6 +453,79 @@ impl Front {
         if slot[j] == NONE {
             slot[j] = 0;
             self.cols.push(j);
+        }
+    }
+}
+
+// A filled column whose row labels form one interval needs no index stream.
+// Store the remaining columns as ordinary sparse scatters.
+#[derive(Debug, Clone)]
+struct Packed {
+    ptr: Vec<usize>,
+    spans: Vec<(usize, usize)>,
+    rows: Vec<usize>,
+    values: Vec<f64>,
+}
+impl Packed {
+    fn new(cols: Columns) -> Self {
+        let mut values = vec![0.; cols.entries.len()];
+        let mut rows = Vec::new();
+        let mut spans = Vec::with_capacity(cols.ptr.len() - 1);
+        for w in cols.ptr.windows(2) {
+            let data = &cols.entries[w[0]..w[1]];
+            let out = &mut values[w[0]..w[1]];
+            let (lo, hi) = data
+                .iter()
+                .fold((NONE, 0), |(lo, hi), &(r, _)| (lo.min(r), hi.max(r)));
+            // Pivoting gives distinct row labels within each column.
+            if lo != NONE && hi - lo + 1 == data.len() {
+                spans.push((lo, NONE));
+                for &(r, x) in data {
+                    out[r - lo] = x
+                }
+            } else {
+                spans.push((NONE, rows.len()));
+                for (v, &(r, x)) in out.iter_mut().zip(data) {
+                    *v = x;
+                    rows.push(r)
+                }
+            }
+        }
+        Self {
+            ptr: cols.ptr,
+            values,
+            rows,
+            spans,
+        }
+    }
+    fn positions(&self, k: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let (start, offset) = self.spans[k];
+        (self.ptr[k]..self.ptr[k + 1])
+            .enumerate()
+            .map(move |(i, idx)| {
+                (
+                    idx,
+                    if start == NONE {
+                        self.rows[offset + i]
+                    } else {
+                        start + i
+                    },
+                )
+            })
+    }
+
+    #[inline]
+    fn update(&self, k: usize, v: f64, b: &mut [f64]) {
+        let x = &self.values[self.ptr[k]..self.ptr[k + 1]];
+        let (start, offset) = self.spans[k];
+        if start != NONE {
+            for (dst, &a) in b[start..start + x.len()].iter_mut().zip(x) {
+                *dst -= a * v
+            }
+        } else {
+            for (&r, &a) in self.rows[offset..offset + x.len()].iter().zip(x) {
+                b[r] -= a * v
+            }
         }
     }
 }

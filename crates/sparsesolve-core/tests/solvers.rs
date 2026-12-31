@@ -118,3 +118,86 @@ fn invalid_structure_and_failed_factorizations() {
         ));
     }
 }
+
+#[test]
+fn refactor_keeps_or_replaces_pivots() {
+    let a = Csc::new(2, vec![0, 2, 4], vec![0, 1, 0, 1], vec![4., 1., 2., 3.]).unwrap();
+    for method in [LuMethod::GilbertPeierls, LuMethod::Multifrontal] {
+        let initial = a.analyze(Ordering::Natural).lu(&a, method).unwrap();
+        for (coeff, mut b) in [
+            (vec![5., 1., 2., 4.], [9., 9.]),
+            (vec![0., 3., 1., 2.], [2., 7.]),
+        ] {
+            let f = initial.refactor(&a.with_values(coeff).unwrap()).unwrap();
+            f.solve_in_place(&mut b).unwrap();
+            assert!((b[0] - 1.).abs() < 1e-13 && (b[1] - 2.).abs() < 1e-13);
+        }
+        let mut old = [8., 7.];
+        initial.solve_in_place(&mut old).unwrap();
+        assert_eq!(old, [1., 2.]);
+    }
+}
+
+#[test]
+fn remote_rook_pivot_and_disconnected_column() {
+    let a = Csc::from_triplets(
+        4,
+        vec![
+            (0, 0, -0.4),
+            (0, 1, -1.4),
+            (1, 0, -1.4),
+            (1, 1, 0.3),
+            (1, 2, 2.35),
+            (2, 1, 2.35),
+            (3, 3, 3.),
+        ],
+    )
+    .unwrap();
+    let factor = a
+        .analyze(Ordering::Natural)
+        .ldl(&a, Pivot::Rook, Default::default())
+        .unwrap();
+    let mut b = [-3.2, 6.25, 4.7, 12.];
+    factor.solve_in_place(&mut b).unwrap();
+    for (x, expected) in b.into_iter().zip([1., 2., 3., 4.]) {
+        assert!((x - expected).abs() < 1e-13)
+    }
+}
+
+#[test]
+fn permuted_transport_refactor() {
+    let n = 101;
+    let mut entries = Vec::new();
+    let mut b = vec![0.; n];
+    for j in 0..n {
+        for (i, v) in [
+            (j, 4.),
+            ((j + 1) % n, -1.),
+            ((j + 10) % n, -0.5),
+            ((j + 39) % n, 0.25),
+        ] {
+            let r = (i + 13) % n;
+            entries.push((r, j, v));
+            b[r] += 2. * v * (j + 1) as f64;
+        }
+    }
+    let a = Csc::from_triplets(n, entries).unwrap();
+    let doubled = a
+        .with_values(a.values().iter().map(|x| 2. * x).collect())
+        .unwrap();
+    for order in ORDERS {
+        let plan = a.analyze(order);
+        for method in [LuMethod::GilbertPeierls, LuMethod::Multifrontal] {
+            let mut x = b.clone();
+            plan.lu(&a, method)
+                .unwrap()
+                .refactor(&doubled)
+                .unwrap()
+                .solve_in_place(&mut x)
+                .unwrap();
+            for (j, v) in x.iter().enumerate() {
+                assert!((v - (j + 1) as f64).abs() < 1e-10)
+            }
+        }
+    }
+}
